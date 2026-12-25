@@ -113,7 +113,7 @@ app.post('/api/sessions/:code/countdown', (req, res) => {
   if (!session) return res.status(404).json({ error: 'Session not found' });
 
   if (active) {
-    session.countdown = { singer, title, songId, seconds: seconds || 10, startedAt: Date.now() };
+    session.countdown = { active: true, singer, title, songId, seconds: seconds || 10, startedAt: Date.now() };
     session.status = 'countdown';
   } else {
     session.countdown = null;

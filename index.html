@@ -446,11 +446,62 @@
         let sseSource = null;
         let pollInterval = null;
         let rtdbPollingInterval = null;
+        let activeRtdbRef = null;
+        let activeRtdbCallback = null;
 
         // Controle de execução do countdown e alerta no celular
         let isCountdownActive = false;
         let currentCountdownSongId = null;
         let currentSingerAlertDismissed = null;
+
+        function normalizeSessionData(raw) {
+            if (!raw || typeof raw !== 'object') return null;
+            const songs = Array.isArray(raw.songs)
+                ? raw.songs.filter(Boolean)
+                : (raw.songs && typeof raw.songs === 'object' ? Object.values(raw.songs).filter(Boolean) : []);
+            return {
+                ...raw,
+                songs,
+                currentSong: raw.currentSong || null,
+                countdown: raw.countdown || null,
+                status: raw.status || 'idle'
+            };
+        }
+
+        function isPermissionError(err) {
+            if (!err) return false;
+            const code = String(err.code || '').toUpperCase();
+            const msg = String(err.message || '');
+            return code.includes('PERMISSION_DENIED') || /permission_denied|permission denied/i.test(msg);
+        }
+
+        async function getFirebaseIdToken() {
+            try {
+                if (typeof firebase !== 'undefined' && firebase.auth) {
+                    const user = firebase.auth().currentUser;
+                    if (user) {
+                        return await user.getIdToken();
+                    }
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        async function getRtdbRestUrl(code) {
+            const base = `${firebaseConfig.databaseURL}/sessions/${encodeURIComponent(code)}.json`;
+            const token = await getFirebaseIdToken();
+            return token ? `${base}?auth=${encodeURIComponent(token)}` : base;
+        }
+
+        function showFirebasePermissionError() {
+            updateConnectionBadge('offline', 'Sem permissão no banco');
+            displayError(`
+                <div class="flex flex-col gap-1">
+                    <span><strong>Erro de permissão no Firebase Realtime Database.</strong></span>
+                    <span class="text-[11px] opacity-80">Verifique as regras de leitura/escrita do nó <code>sessions/$sessionId</code> no Console do Firebase.</span>
+                </div>
+            `);
+        }
 
         function playStageCallSound() {
             try {
@@ -480,36 +531,225 @@
             if (modal) modal.classList.add('hidden');
         }
 
-        function syncSessionToCloud(code, data) {
-            if (!code || !data) return;
+        async function syncSessionToCloud(code, data) {
+            if (!code || !data) return { ok: false };
+            await initFirebase();
 
-            // 1. Firebase Realtime Database SDK (Tempo Real para GitHub Pages e Celular)
+            const payload = {
+                ...data,
+                code,
+                songs: Array.isArray(data.songs) ? data.songs : [],
+                updatedAt: new Date().toISOString()
+            };
+
+            let cloudOk = false;
+            let permissionDenied = false;
+
+            // 1. Firebase Realtime Database SDK (principal para tempo real)
             if (rtdb) {
                 try {
-                    rtdb.ref('sessions/' + code).set(data).catch(() => {});
-                } catch(e) {}
+                    await withTimeout(rtdb.ref('sessions/' + code).set(payload), 6000, 'Timeout RTDB set');
+                    cloudOk = true;
+                } catch (e) {
+                    console.warn('Falha ao gravar no RTDB via SDK:', e);
+                    if (isPermissionError(e)) permissionDenied = true;
+                }
             }
 
-            // 2. Firebase Realtime Database REST (Infalível para conexões estáticas)
-            try {
-                fetch(`https://karaoke-top-default-rtdb.firebaseio.com/sessions/${code}.json`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(data)
-                }).catch(() => {});
-            } catch(e) {}
+            // 2. Fallback via REST apenas se o SDK falhou por rede/indisponibilidade
+            if (!cloudOk && !permissionDenied) {
+                try {
+                    const url = await getRtdbRestUrl(code);
+                    const res = await withTimeout(fetch(url, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    }), 6000, 'Timeout RTDB REST PUT');
+
+                    if (res.ok) {
+                        cloudOk = true;
+                    } else if (res.status === 401 || res.status === 403) {
+                        permissionDenied = true;
+                    }
+                } catch (e) {
+                    console.warn('Falha ao gravar no RTDB via REST:', e);
+                }
+            }
 
             // 3. Servidor Local (se estiver rodando via Node.js)
-            syncSessionToServer(data);
+            const localOk = await syncSessionToServer(payload);
+
+            return { ok: cloudOk || localOk, cloudOk, localOk, permissionDenied };
         }
 
-        function syncSessionToServer(data) {
-            if (!currentSessionCode) return;
-            fetch(`/api/sessions/${currentSessionCode}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(data)
-            }).catch(() => {});
+        async function updateSessionFieldsInCloud(code, fields) {
+            if (!code || !fields) return { ok: false };
+            await initFirebase();
+
+            const patch = {
+                ...fields,
+                updatedAt: new Date().toISOString()
+            };
+
+            let cloudOk = false;
+            let permissionDenied = false;
+
+            if (rtdb) {
+                try {
+                    await withTimeout(rtdb.ref('sessions/' + code).update(patch), 6000, 'Timeout RTDB update');
+                    cloudOk = true;
+                } catch (e) {
+                    console.warn('Falha ao atualizar campos no RTDB via SDK:', e);
+                    if (isPermissionError(e)) permissionDenied = true;
+                }
+            }
+
+            if (!cloudOk && !permissionDenied) {
+                try {
+                    const url = await getRtdbRestUrl(code);
+                    const res = await withTimeout(fetch(url, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(patch)
+                    }), 6000, 'Timeout RTDB REST PATCH');
+
+                    if (res.ok) {
+                        cloudOk = true;
+                    } else if (res.status === 401 || res.status === 403) {
+                        permissionDenied = true;
+                    }
+                } catch (e) {}
+            }
+
+            const localOk = await syncSessionToServer({ ...sessionData, ...patch });
+            return { ok: cloudOk || localOk, cloudOk, localOk, permissionDenied };
+        }
+
+        async function addSongToSession(code, newSong) {
+            await initFirebase();
+
+            let cloudOk = false;
+            let permissionDenied = false;
+
+            if (rtdb) {
+                try {
+                    const result = await withTimeout(
+                        rtdb.ref('sessions/' + code + '/songs').transaction((current) => {
+                            const list = Array.isArray(current)
+                                ? current.filter(Boolean)
+                                : (current && typeof current === 'object' ? Object.values(current).filter(Boolean) : []);
+                            list.push(newSong);
+                            return list;
+                        }),
+                        6000,
+                        'Timeout RTDB transaction'
+                    );
+                    if (result && result.committed) {
+                        const updatedSongs = result.snapshot.val();
+                        sessionData.songs = Array.isArray(updatedSongs)
+                            ? updatedSongs.filter(Boolean)
+                            : (updatedSongs ? Object.values(updatedSongs).filter(Boolean) : []);
+                        cloudOk = true;
+                    }
+                } catch (e) {
+                    console.warn('Falha na transação de fila no RTDB:', e);
+                    if (isPermissionError(e)) permissionDenied = true;
+                }
+            }
+
+            let localOk = false;
+            try {
+                const res = await fetch(`/api/sessions/${code}/songs`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(newSong)
+                });
+                if (res.ok) {
+                    const payload = await res.json();
+                    if (payload && payload.session) {
+                        sessionData = normalizeSessionData(payload.session);
+                    }
+                    localOk = true;
+                }
+            } catch (e) {}
+
+            if (!cloudOk && !localOk && !permissionDenied) {
+                if (!sessionData.songs) sessionData.songs = [];
+                sessionData.songs.push(newSong);
+                const fallbackRes = await syncSessionToCloud(code, sessionData);
+                cloudOk = fallbackRes.cloudOk;
+                permissionDenied = fallbackRes.permissionDenied;
+            }
+
+            return { ok: cloudOk || localOk, cloudOk, localOk, permissionDenied };
+        }
+
+        async function fetchSessionFromCloud(code) {
+            await initFirebase();
+
+            let permissionDenied = false;
+
+            // 1. Tenta via SDK do Firebase RTDB (já autenticado)
+            if (rtdb) {
+                try {
+                    const snap = await withTimeout(rtdb.ref('sessions/' + code).once('value'), 5000, 'Timeout RTDB once');
+                    const val = normalizeSessionData(snap.val());
+                    if (val && val.code === code) {
+                        return { status: 'found', data: val };
+                    }
+                    return { status: 'not_found' };
+                } catch (e) {
+                    console.warn('Falha ao ler sessão via RTDB SDK:', e);
+                    if (isPermissionError(e)) permissionDenied = true;
+                }
+            }
+
+            // 2. Fallback via REST com token de autenticação
+            if (!permissionDenied) {
+                try {
+                    const url = await getRtdbRestUrl(code);
+                    const rtdbRes = await withTimeout(fetch(url), 5000, 'Timeout RTDB REST GET');
+                    if (rtdbRes.ok) {
+                        const data = normalizeSessionData(await rtdbRes.json());
+                        if (data && data.code === code) {
+                            return { status: 'found', data };
+                        }
+                        return { status: 'not_found' };
+                    }
+                    if (rtdbRes.status === 401 || rtdbRes.status === 403) {
+                        permissionDenied = true;
+                    }
+                } catch (e) {}
+            }
+
+            return { status: permissionDenied ? 'permission_denied' : 'error' };
+        }
+
+        async function fetchSessionFromServer(code) {
+            try {
+                const res = await fetch(`/api/sessions/${code}`);
+                if (res.ok) {
+                    const data = normalizeSessionData(await res.json());
+                    if (data && data.code === code) {
+                        return data;
+                    }
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        async function syncSessionToServer(data) {
+            if (!currentSessionCode) return false;
+            try {
+                const res = await fetch(`/api/sessions/${currentSessionCode}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(data)
+                });
+                return res.ok;
+            } catch (e) {
+                return false;
+            }
         }
 
         function initSseFallback(code) {
@@ -522,7 +762,7 @@
                     sseSource = new EventSource(`/api/sessions/${code}/stream`);
                     sseSource.onmessage = (event) => {
                         try {
-                            const data = JSON.parse(event.data);
+                            const data = normalizeSessionData(JSON.parse(event.data));
                             if (data && data.code === code) {
                                 sessionData = data;
                                 hideError();
@@ -546,7 +786,8 @@
                 }
                 fetch(`/api/sessions/${code}`)
                     .then(r => r.ok ? r.json() : null)
-                    .then(data => {
+                    .then(raw => {
+                        const data = normalizeSessionData(raw);
                         if (data && data.code === code) {
                             sessionData = data;
                             hideError();
@@ -573,12 +814,12 @@
             if (typeof firebase === 'undefined') return Promise.resolve();
             if (authPromise) return authPromise;
 
-            authPromise = new Promise((resolve) => {
+            authPromise = (async () => {
                 try {
                     if (!firebase.apps.length) {
                         firebase.initializeApp(firebaseConfig);
                     }
-                    
+
                     if (firebase.database) {
                         rtdb = firebase.database();
                         isFirebaseActive = true;
@@ -588,12 +829,19 @@
                         try { db = firebase.firestore(); } catch(e) {}
                     }
 
-                    resolve();
+                    if (firebase.auth) {
+                        try {
+                            if (!firebase.auth().currentUser) {
+                                await withTimeout(firebase.auth().signInAnonymously(), 5000, 'Timeout auth anônimo');
+                            }
+                        } catch (authErr) {
+                            console.warn("Aviso na autenticação anônima Firebase:", authErr);
+                        }
+                    }
                 } catch (e) {
                     console.warn("Exceção Firebase:", e);
-                    resolve();
                 }
-            });
+            })();
 
             return authPromise;
         }
@@ -703,9 +951,28 @@
             if (box) box.classList.add('hidden');
         }
 
+        function detachRtdbListener() {
+            if (activeRtdbRef && activeRtdbCallback) {
+                try {
+                    activeRtdbRef.off('value', activeRtdbCallback);
+                } catch (e) {}
+            }
+            activeRtdbRef = null;
+            activeRtdbCallback = null;
+
+            if (rtdbPollingInterval) {
+                clearInterval(rtdbPollingInterval);
+                rtdbPollingInterval = null;
+            }
+        }
+
         function resetToLanding() {
             currentSessionCode = null;
             currentUser = { name: '', role: 'guest' };
+            sessionData = { songs: [], status: 'idle', currentSong: null, countdown: null };
+            currentSingerAlertDismissed = null;
+
+            detachRtdbListener();
 
             if (sseSource) {
                 sseSource.close();
@@ -747,7 +1014,7 @@
 
         async function createSession() {
             const hostName = document.getElementById('hostNameInput').value.trim() || 'Anfitrião';
-            
+
             currentUser = { name: hostName, role: 'host' };
             currentSessionCode = Math.floor(1000 + Math.random() * 9000).toString();
 
@@ -756,21 +1023,81 @@
                 host: hostName,
                 songs: [],
                 currentSong: null,
+                countdown: null,
                 status: 'idle',
                 createdAt: new Date().toISOString()
             };
 
-            // 1. Muda de tela e configura o monitor instantaneamente
+            // 1. Muda de tela e configura o monitor em estado "Conectando..."
             updateUrlSession(currentSessionCode);
             setupMonitorView();
-            updateConnectionBadge('online', 'Conectado');
+            updateConnectionBadge('connecting', 'Conectando...');
             hideError();
 
-            // 2. Salva e sincroniza na nuvem (Firebase RTDB + Servidor)
-            syncSessionToCloud(currentSessionCode, sessionData);
+            // 2. Garante Firebase inicializado e salva na nuvem (Firebase RTDB + Servidor)
+            await initFirebase();
+            const syncResult = await syncSessionToCloud(currentSessionCode, sessionData);
+
+            if (syncResult.ok) {
+                updateConnectionBadge('online', 'Conectado');
+                hideError();
+            } else if (syncResult.permissionDenied) {
+                showFirebasePermissionError();
+            } else {
+                updateConnectionBadge('offline', 'Erro de conexão');
+                displayError(`
+                    <div class="flex flex-col gap-1">
+                        <span>Não foi possível publicar a sessão <strong>#${currentSessionCode}</strong> na nuvem.</span>
+                        <span class="text-[11px] opacity-80">Verifique sua conexão com a internet e tente novamente.</span>
+                    </div>
+                `);
+            }
 
             // 3. Conecta listeners de tempo real
             listenSessionUpdates(currentSessionCode);
+        }
+
+        async function connectGuestToSession(code, notFoundHint) {
+            await initFirebase();
+            listenSessionUpdates(code);
+
+            // 1. Tenta carregar do Firebase Realtime Database (Nuvem GitHub Pages)
+            const cloudResult = await fetchSessionFromCloud(code);
+            if (cloudResult.status === 'found' && cloudResult.data) {
+                sessionData = cloudResult.data;
+                renderUI();
+                updateConnectionBadge('online', 'Conectado');
+                hideError();
+                return;
+            }
+
+            // 2. Tenta carregar do servidor local
+            const localData = await fetchSessionFromServer(code);
+            if (localData) {
+                sessionData = localData;
+                renderUI();
+                updateConnectionBadge('online', 'Conectado');
+                hideError();
+                return;
+            }
+
+            // Se o Firebase recusou permissão e não há servidor local, avisa imediatamente
+            if (cloudResult.status === 'permission_denied') {
+                showFirebasePermissionError();
+                return;
+            }
+
+            setTimeout(() => {
+                if (!sessionData || !sessionData.code || sessionData.code !== currentSessionCode) {
+                    updateConnectionBadge('offline', 'Sala não encontrada');
+                    displayError(`
+                        <div class="flex flex-col gap-1">
+                            <span>Sessão <strong>#${code}</strong> não encontrada.</span>
+                            <span class="text-[11px] opacity-80">${notFoundHint}</span>
+                        </div>
+                    `);
+                }
+            }, 3500);
         }
 
         async function joinSession() {
@@ -784,6 +1111,7 @@
 
             currentUser = { name: guestName, role: 'guest' };
             currentSessionCode = code;
+            sessionData = { songs: [], status: 'idle', currentSong: null, countdown: null };
 
             document.getElementById('guestNameQuickInput').value = guestName;
 
@@ -792,49 +1120,10 @@
             updateConnectionBadge('connecting', 'Conectando...');
             hideError();
 
-            listenSessionUpdates(currentSessionCode);
-
-            // 1. Tenta carregar do Firebase Realtime Database (Nuvem GitHub Pages)
-            try {
-                const rtdbRes = await fetch(`https://karaoke-top-default-rtdb.firebaseio.com/sessions/${currentSessionCode}.json`);
-                if (rtdbRes.ok) {
-                    const data = await rtdbRes.json();
-                    if (data && data.code === currentSessionCode) {
-                        sessionData = data;
-                        renderUI();
-                        updateConnectionBadge('online', 'Conectado');
-                        hideError();
-                        return;
-                    }
-                }
-            } catch(e) {}
-
-            // 2. Tenta carregar do servidor local
-            try {
-                const res = await fetch(`/api/sessions/${currentSessionCode}`);
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data && data.code === currentSessionCode) {
-                        sessionData = data;
-                        renderUI();
-                        updateConnectionBadge('online', 'Conectado');
-                        hideError();
-                        return;
-                    }
-                }
-            } catch (e) {}
-
-            setTimeout(() => {
-                if (!sessionData || !sessionData.code || sessionData.code !== currentSessionCode) {
-                    updateConnectionBadge('offline', 'Sala não encontrada');
-                    displayError(`
-                        <div class="flex flex-col gap-1">
-                            <span>Sessão <strong>#${code}</strong> não encontrada.</span>
-                            <span class="text-[11px] opacity-80">Verifique se o código de 4 dígitos confere com o mostrado na tela da TV.</span>
-                        </div>
-                    `);
-                }
-            }, 3500);
+            await connectGuestToSession(
+                currentSessionCode,
+                'Verifique se o código de 4 dígitos confere com o mostrado na tela da TV.'
+            );
         }
 
         function updateUrlSession(code) {
@@ -848,45 +1137,57 @@
         }
 
         function listenSessionUpdates(code) {
+            detachRtdbListener();
             initSseFallback(code);
             startSessionPolling(code);
 
             // 1. Listener WebSockets do Firebase Realtime Database
             if (rtdb) {
                 try {
-                    rtdb.ref('sessions/' + code).on('value', (snapshot) => {
-                        const val = snapshot.val();
+                    const ref = rtdb.ref('sessions/' + code);
+                    const onValue = (snapshot) => {
+                        const val = normalizeSessionData(snapshot.val());
                         if (val && val.code === code) {
                             hideError();
                             updateConnectionBadge('online', 'Conectado');
                             sessionData = val;
                             renderUI();
                         }
-                    });
+                    };
+                    const onError = (err) => {
+                        console.warn("RTDB listener erro:", err);
+                        if (isPermissionError(err) && (!sessionData || sessionData.code !== code)) {
+                            showFirebasePermissionError();
+                        }
+                    };
+                    ref.on('value', onValue, onError);
+                    activeRtdbRef = ref;
+                    activeRtdbCallback = onValue;
                 } catch(e) {
                     console.warn("RTDB listener aviso:", e);
                 }
             }
 
-            // 2. Polling no Firebase RTDB (Infalível para o GitHub Pages)
-            if (rtdbPollingInterval) clearInterval(rtdbPollingInterval);
-            rtdbPollingInterval = setInterval(() => {
+            // 2. Polling no Firebase RTDB (Fallback para conexões instáveis)
+            rtdbPollingInterval = setInterval(async () => {
                 if (!currentSessionCode || currentSessionCode !== code) {
-                    clearInterval(rtdbPollingInterval);
+                    detachRtdbListener();
                     return;
                 }
-                fetch(`https://karaoke-top-default-rtdb.firebaseio.com/sessions/${code}.json`)
-                    .then(r => r.ok ? r.json() : null)
-                    .then(val => {
+                try {
+                    const url = await getRtdbRestUrl(code);
+                    const r = await fetch(url);
+                    if (r.ok) {
+                        const val = normalizeSessionData(await r.json());
                         if (val && val.code === code) {
                             hideError();
                             updateConnectionBadge('online', 'Conectado');
                             sessionData = val;
                             renderUI();
                         }
-                    })
-                    .catch(() => {});
-            }, 2000);
+                    }
+                } catch (e) {}
+            }, 3000);
         }
 
         function renderUI() {
@@ -956,18 +1257,28 @@
             if (timerElem) timerElem.textContent = seconds;
             playBeepSound();
 
-            // Notifica o servidor imediatamente para chamar a pessoa no celular!
+            // Notifica a nuvem (Firebase RTDB) e o servidor local imediatamente para chamar a pessoa no celular!
             if (currentUser.role === 'host') {
+                const countdownPayload = {
+                    active: true,
+                    singer: song.userName,
+                    title: song.title || 'Música',
+                    songId: song.id,
+                    seconds: 10,
+                    startedAt: Date.now()
+                };
+                sessionData.countdown = countdownPayload;
+                sessionData.status = 'countdown';
+
+                updateSessionFieldsInCloud(currentSessionCode, {
+                    countdown: countdownPayload,
+                    status: 'countdown'
+                });
+
                 fetch(`/api/sessions/${currentSessionCode}/countdown`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        active: true,
-                        singer: song.userName,
-                        title: song.title || 'Música',
-                        songId: song.id,
-                        seconds: 10
-                    })
+                    body: JSON.stringify(countdownPayload)
                 }).catch(() => {});
             }
 
@@ -997,6 +1308,9 @@
             }
 
             if (!sessionData.songs || sessionData.songs.length === 0) {
+                sessionData.countdown = null;
+                sessionData.status = 'idle';
+                updateSessionFieldsInCloud(currentSessionCode, { countdown: null, status: 'idle' });
                 document.getElementById('playerEmptyState').classList.remove('hidden');
                 return;
             }
@@ -1019,7 +1333,12 @@
             playVideoInPlayer(currentSong.videoId);
 
             // 3. Sincroniza estado na nuvem (GitHub Pages / Firebase RTDB) e no servidor local
-            syncSessionToCloud(currentSessionCode, sessionData);
+            updateSessionFieldsInCloud(currentSessionCode, {
+                songs: sessionData.songs,
+                currentSong: sessionData.currentSong,
+                countdown: null,
+                status: 'playing'
+            });
         }
 
         function playVideoInPlayer(videoId) {
@@ -1057,7 +1376,11 @@
             minimizePlayer();
             document.getElementById('currentSongBar').classList.add('hidden');
 
-            syncSessionToCloud(currentSessionCode, sessionData);
+            updateSessionFieldsInCloud(currentSessionCode, {
+                currentSong: null,
+                countdown: null,
+                status: 'idle'
+            });
             fetch(`/api/sessions/${currentSessionCode}/skip`, { method: 'POST' }).catch(() => {});
 
             checkQueueState();
@@ -1078,7 +1401,11 @@
             sessionData.status = 'idle';
             document.getElementById('currentSongBar').classList.add('hidden');
 
-            syncSessionToCloud(currentSessionCode, sessionData);
+            updateSessionFieldsInCloud(currentSessionCode, {
+                currentSong: null,
+                countdown: null,
+                status: 'idle'
+            });
             fetch(`/api/sessions/${currentSessionCode}/skip`, { method: 'POST' }).catch(() => {});
 
             showToast('Música pulada!', 'info');
@@ -1111,7 +1438,11 @@
             document.getElementById('currentSongBar').classList.add('hidden');
             document.getElementById('playerEmptyState').classList.remove('hidden');
 
-            syncSessionToCloud(currentSessionCode, sessionData);
+            updateSessionFieldsInCloud(currentSessionCode, {
+                currentSong: null,
+                countdown: null,
+                status: 'idle'
+            });
             fetch(`/api/sessions/${currentSessionCode}/skip`, { method: 'POST' }).catch(() => {});
 
             showToast('Música fechada.', 'info');
@@ -1217,19 +1548,24 @@
                 createdAt: new Date().toISOString()
             };
 
-            if (!sessionData.songs) sessionData.songs = [];
-            sessionData.songs.push(newSong);
-            renderUI();
-
-            // Sincroniza fila na nuvem (GitHub Pages / Firebase RTDB) e servidor local
-            syncSessionToCloud(currentSessionCode, sessionData);
-
-            renderUI();
-            queryInput.value = '';
+            // Adiciona na fila de forma atômica na nuvem (Firebase RTDB) e no servidor local
+            const addResult = await addSongToSession(currentSessionCode, newSong);
 
             btn.disabled = false;
             btn.innerHTML = `<i class="fa-solid fa-plus text-sm"></i> <span>Adicionar à Fila</span>`;
 
+            if (!addResult.ok) {
+                if (addResult.permissionDenied) {
+                    showFirebasePermissionError();
+                    showToast('Sem permissão para adicionar música no Firebase.', 'error');
+                } else {
+                    showToast('Não foi possível enviar a música. Verifique sua conexão.', 'error');
+                }
+                return;
+            }
+
+            renderUI();
+            queryInput.value = '';
             showToast(`Música "${songResult.title}" enviada!`, 'success');
         }
 
@@ -1455,59 +1791,23 @@
         }
 
         window.addEventListener('DOMContentLoaded', async () => {
-            initFirebase().catch(console.warn);
+            await initFirebase().catch(console.warn);
 
             try {
                 const params = new URLSearchParams(window.location.search);
-                const sessionParam = params.get('session');
+                const sessionParam = (params.get('session') || '').trim();
                 if (sessionParam) {
                     currentSessionCode = sessionParam;
                     currentUser.role = 'guest';
+                    sessionData = { songs: [], status: 'idle', currentSong: null, countdown: null };
                     setupGuestView();
                     updateConnectionBadge('connecting', 'Conectando...');
                     hideError();
 
-                    listenSessionUpdates(currentSessionCode);
-
-                    // 1. Tenta carregar da nuvem Firebase Realtime Database (GitHub Pages)
-                    try {
-                        const rtdbRes = await fetch(`https://karaoke-top-default-rtdb.firebaseio.com/sessions/${currentSessionCode}.json`);
-                        if (rtdbRes.ok) {
-                            const data = await rtdbRes.json();
-                            if (data && data.code === currentSessionCode) {
-                                sessionData = data;
-                                renderUI();
-                                updateConnectionBadge('online', 'Conectado');
-                                hideError();
-                            }
-                        }
-                    } catch(e) {}
-
-                    // 2. Tenta carregar do servidor local se disponível
-                    try {
-                        const res = await fetch(`/api/sessions/${currentSessionCode}`);
-                        if (res.ok) {
-                            const data = await res.json();
-                            if (data && data.code === currentSessionCode) {
-                                sessionData = data;
-                                renderUI();
-                                updateConnectionBadge('online', 'Conectado');
-                                hideError();
-                            }
-                        }
-                    } catch (e) {}
-
-                    setTimeout(() => {
-                        if (!sessionData || !sessionData.code || sessionData.code !== currentSessionCode) {
-                            updateConnectionBadge('offline', 'Sala não encontrada');
-                            displayError(`
-                                <div class="flex flex-col gap-1">
-                                    <span>Sessão <strong>#${currentSessionCode}</strong> não encontrada.</span>
-                                    <span class="text-[11px] opacity-80">Verifique se a sessão ainda está aberta na tela da TV.</span>
-                                </div>
-                            `);
-                        }
-                    }, 4000);
+                    await connectGuestToSession(
+                        currentSessionCode,
+                        'Verifique se a sessão ainda está aberta na tela da TV.'
+                    );
                 }
             } catch(e) {
                 console.warn("Aviso na leitura de parâmetros de URL:", e);
