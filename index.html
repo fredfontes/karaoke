@@ -368,7 +368,7 @@
                                 </div>
                                 <div>
                                     <h4 class="text-xs font-extrabold text-amber-300 uppercase tracking-wide">Música com direitos autorais</h4>
-                                    <p class="text-xs text-slate-200 mt-1 leading-relaxed">
+                                    <p id="copyrightWarningMessage" class="text-xs text-slate-200 mt-1 leading-relaxed">
                                         O YouTube bloqueou a reprodução desta versão (<span id="copyrightSongTitle" class="font-bold text-white"></span>) no karaokê. Ela <strong>não</strong> foi adicionada à fila.
                                     </p>
                                 </div>
@@ -384,9 +384,9 @@
                             <i class="fa-solid fa-arrow-up-right-from-square text-[10px] opacity-80"></i>
                         </a>
 
-                        <p class="text-[11px] text-amber-200/85 leading-relaxed">
+                        <p id="copyrightWarningTip" class="text-[11px] text-amber-200/85 leading-relaxed">
                             <i class="fa-solid fa-lightbulb text-amber-400 mr-1"></i>
-                            Procure <strong>outras versões que não sejam a primeira</strong> da pesquisa, copie o link do vídeo no YouTube e cole no campo <strong>Música ou Artista</strong> acima.
+                            Procure <strong>outras versões mais abaixo</strong> na pesquisa, copie o link do vídeo no YouTube e cole no campo <strong>Música ou Artista</strong> acima.
                         </p>
                     </div>
                 </div>
@@ -1491,14 +1491,52 @@
             showToast('Música fechada.', 'info');
         }
 
-        function showCopyrightWarning(songTitle, searchTerm) {
+        function showCopyrightWarning(songTitle, searchTerm, options = {}) {
             const box = document.getElementById('copyrightWarningBox');
-            const titleEl = document.getElementById('copyrightSongTitle');
+            const messageEl = document.getElementById('copyrightWarningMessage');
+            const tipEl = document.getElementById('copyrightWarningTip');
             const searchBtn = document.getElementById('copyrightYoutubeSearchBtn');
             if (!box) return;
 
-            if (titleEl) {
-                titleEl.textContent = songTitle || 'esta música';
+            const testedCount = Number(options.testedCount) || 1;
+            const isDirectLink = Boolean(options.isDirectLink);
+            const displayLabel = songTitle || 'esta música';
+
+            if (messageEl) {
+                messageEl.textContent = '';
+                const titleSpan = document.createElement('span');
+                titleSpan.id = 'copyrightSongTitle';
+                titleSpan.className = 'font-bold text-white';
+                titleSpan.textContent = displayLabel;
+
+                const strongNot = document.createElement('strong');
+                strongNot.textContent = 'não';
+
+                if (!isDirectLink && testedCount > 1) {
+                    messageEl.append(
+                        `Testamos as ${testedCount} primeiras versões de "`,
+                        titleSpan,
+                        '", mas o YouTube bloqueou todas por direitos autorais. Ela ',
+                        strongNot,
+                        ' foi adicionada à fila.'
+                    );
+                } else {
+                    messageEl.append(
+                        'O YouTube bloqueou a reprodução desta versão (',
+                        titleSpan,
+                        ') no karaokê. Ela ',
+                        strongNot,
+                        ' foi adicionada à fila.'
+                    );
+                }
+            }
+
+            if (tipEl) {
+                if (!isDirectLink && testedCount > 1) {
+                    tipEl.innerHTML = `<i class="fa-solid fa-lightbulb text-amber-400 mr-1"></i> Procure <strong>outras versões mais abaixo</strong> (após as ${testedCount} primeiras) na pesquisa, copie o link do vídeo no YouTube e cole no campo <strong>Música ou Artista</strong> acima.`;
+                } else {
+                    tipEl.innerHTML = `<i class="fa-solid fa-lightbulb text-amber-400 mr-1"></i> Procure <strong>outras versões que não sejam a primeira</strong> da pesquisa, copie o link do vídeo no YouTube e cole no campo <strong>Música ou Artista</strong> acima.`;
+                }
             }
 
             if (searchBtn) {
@@ -1659,29 +1697,54 @@
             });
         }
 
-        async function fetchYouTubeVideoId(query) {
+        async function fetchYouTubeVideoCandidates(query, maxResults = 3) {
             // Se o usuário colou uma URL do YouTube ou ID direto de 11 caracteres
             const urlMatch = query.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|shorts\/|live\/|watch\?v=|watch\?.+&v=))([\w-]{11})/);
             if (urlMatch && urlMatch[1]) {
-                return { videoId: urlMatch[1], title: "Música Selecionada via Link", isDirectLink: true, searchTerm: null };
+                return {
+                    candidates: [{ videoId: urlMatch[1], title: "Música Selecionada via Link" }],
+                    isDirectLink: true,
+                    searchTerm: null
+                };
             }
 
             if (/^[a-zA-Z0-9_-]{11}$/.test(query.trim())) {
-                return { videoId: query.trim(), title: "Música Selecionada", isDirectLink: true, searchTerm: null };
+                return {
+                    candidates: [{ videoId: query.trim(), title: "Música Selecionada" }],
+                    isDirectLink: true,
+                    searchTerm: null
+                };
             }
 
             const searchTerm = query.toLowerCase().includes('karaoke') ? query : `${query} karaoke`;
+            const addUniqueCandidate = (list, seen, videoId, title) => {
+                if (!videoId || typeof videoId !== 'string' || videoId.length !== 11 || seen.has(videoId)) return;
+                seen.add(videoId);
+                list.push({ videoId, title: title || searchTerm });
+            };
 
-            // 1. Busca via proxy no servidor local (rápido, com timeout de 2s)
+            // 1. Busca via proxy no servidor local (rápido, com timeout de 2.5s)
             try {
                 const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 2000);
-                const response = await fetch(`/api/search?q=${encodeURIComponent(searchTerm)}`, { signal: controller.signal });
+                const timeoutId = setTimeout(() => controller.abort(), 2500);
+                const response = await fetch(`/api/search?q=${encodeURIComponent(searchTerm)}&limit=${maxResults}`, { signal: controller.signal });
                 clearTimeout(timeoutId);
                 if (response.ok) {
                     const data = await response.json();
-                    if (data && data.videoId) {
-                        return { videoId: data.videoId, title: data.title || searchTerm, isDirectLink: false, searchTerm };
+                    const candidates = [];
+                    const seen = new Set();
+
+                    if (Array.isArray(data?.candidates)) {
+                        for (const item of data.candidates) {
+                            addUniqueCandidate(candidates, seen, item?.videoId, item?.title);
+                            if (candidates.length >= maxResults) break;
+                        }
+                    }
+                    if (candidates.length === 0 && data && data.videoId) {
+                        addUniqueCandidate(candidates, seen, data.videoId, data.title);
+                    }
+                    if (candidates.length > 0) {
+                        return { candidates, isDirectLink: false, searchTerm };
                     }
                 }
             } catch (err) {}
@@ -1705,13 +1768,17 @@
                     if (response.ok) {
                         const data = await response.json();
                         if (data && data.items && data.items.length > 0) {
+                            const candidates = [];
+                            const seen = new Set();
                             for (const item of data.items) {
                                 if (item && item.url) {
                                     const vidId = item.url.replace('/watch?v=', '').split('&')[0];
-                                    if (vidId && vidId.length === 11) {
-                                        return { videoId: vidId, title: item.title || searchTerm, isDirectLink: false, searchTerm };
-                                    }
+                                    addUniqueCandidate(candidates, seen, vidId, item.title);
+                                    if (candidates.length >= maxResults) break;
                                 }
+                            }
+                            if (candidates.length > 0) {
+                                return { candidates, isDirectLink: false, searchTerm };
                             }
                         }
                     }
@@ -1742,9 +1809,9 @@
             btn.disabled = true;
             btn.innerHTML = `<i class="fa-solid fa-compact-disc animate-spin"></i> <span>Procurando música...</span>`;
 
-            let songResult;
+            let searchResult;
             try {
-                songResult = await fetchYouTubeVideoId(query);
+                searchResult = await fetchYouTubeVideoCandidates(query, 3);
             } catch (err) {
                 btn.disabled = false;
                 btn.innerHTML = `<i class="fa-solid fa-plus text-sm"></i> <span>Adicionar à Fila</span>`;
@@ -1752,30 +1819,57 @@
                 return;
             }
 
-            // Verifica se o vídeo permite reprodução incorporada (evita bloqueio por direitos autorais no palco)
-            btn.innerHTML = `<i class="fa-solid fa-shield-halved animate-pulse"></i> <span>Verificando permissão do vídeo...</span>`;
-            const embedCheck = await checkVideoEmbeddable(songResult.videoId);
+            // Testa automaticamente até 3 versões (1ª -> 2ª -> 3ª) para evitar bloqueio por direitos autorais no palco
+            let selectedSong = null;
+            let lastOembedTitle = null;
+            const candidates = searchResult.candidates.slice(0, 3);
 
-            if (embedCheck.title && songResult.isDirectLink) {
-                songResult.title = embedCheck.title;
+            for (let idx = 0; idx < candidates.length; idx++) {
+                const candidate = candidates[idx];
+                const statusLabel = idx === 0
+                    ? 'Verificando permissão do vídeo...'
+                    : `${idx}ª versão bloqueada. Testando ${idx + 1}ª versão...`;
+
+                btn.innerHTML = `<i class="fa-solid fa-shield-halved animate-pulse"></i> <span>${statusLabel}</span>`;
+
+                const embedCheck = await checkVideoEmbeddable(candidate.videoId);
+                if (embedCheck.title) {
+                    lastOembedTitle = embedCheck.title;
+                }
+
+                if (embedCheck.playable) {
+                    selectedSong = {
+                        videoId: candidate.videoId,
+                        title: (embedCheck.title && searchResult.isDirectLink) ? embedCheck.title : candidate.title,
+                        attemptIndex: idx
+                    };
+                    break;
+                }
             }
 
-            if (!embedCheck.playable) {
+            if (!selectedSong) {
                 btn.disabled = false;
                 btn.innerHTML = `<i class="fa-solid fa-plus text-sm"></i> <span>Adicionar à Fila</span>`;
 
-                const fallbackSearchTerm = songResult.searchTerm
-                    || embedCheck.title
-                    || (!songResult.isDirectLink ? query : 'karaoke');
+                const fallbackSearchTerm = searchResult.searchTerm
+                    || lastOembedTitle
+                    || (!searchResult.isDirectLink ? query : 'karaoke');
 
-                showCopyrightWarning(songResult.title, fallbackSearchTerm);
+                const displayTitle = searchResult.isDirectLink
+                    ? (lastOembedTitle || candidates[0]?.title || 'esta música')
+                    : query;
+
+                showCopyrightWarning(displayTitle, fallbackSearchTerm, {
+                    testedCount: candidates.length,
+                    isDirectLink: searchResult.isDirectLink
+                });
                 return;
             }
 
             const newSong = {
                 id: Date.now().toString(),
-                videoId: songResult.videoId,
-                title: songResult.title,
+                videoId: selectedSong.videoId,
+                title: selectedSong.title,
                 userName: userName,
                 createdAt: new Date().toISOString()
             };
@@ -1798,7 +1892,7 @@
 
             renderUI();
             queryInput.value = '';
-            showToast(`Música "${songResult.title}" enviada!`, 'success');
+            showToast(`Música "${selectedSong.title}" enviada!`, 'success');
         }
 
         function maximizePlayer() {

@@ -188,7 +188,14 @@ app.get('/api/search', async (req, res) => {
     return res.status(400).json({ error: 'Missing search query' });
   }
 
+  const maxResults = Math.min(Math.max(parseInt(req.query.limit, 10) || 3, 1), 5);
   const searchTerm = query.toLowerCase().includes('karaoke') ? query : `${query} karaoke`;
+
+  const addCandidate = (list, seen, videoId, title) => {
+    if (!videoId || typeof videoId !== 'string' || videoId.length !== 11 || seen.has(videoId)) return;
+    seen.add(videoId);
+    list.push({ videoId, title: title || searchTerm });
+  };
 
   // 1. First attempt: Direct YouTube search scrape (no API key needed)
   try {
@@ -202,28 +209,41 @@ app.get('/api/search', async (req, res) => {
 
     if (ytRes.ok) {
       const html = await ytRes.text();
+      const candidates = [];
+      const seen = new Set();
 
       // Find ytInitialData JSON
       const jsonMatch = html.match(/ytInitialData\s*=\s*({.+?});\s*<\/script>/);
       if (jsonMatch) {
         const initialData = JSON.parse(jsonMatch[1]);
         const contents = initialData?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents;
-        
+
         if (Array.isArray(contents)) {
           for (const item of contents) {
             const v = item.videoRenderer;
             if (v && v.videoId) {
               const title = v.title?.runs?.[0]?.text || searchTerm;
-              return res.json({ videoId: v.videoId, title });
+              addCandidate(candidates, seen, v.videoId, title);
+              if (candidates.length >= maxResults) break;
             }
           }
         }
       }
 
-      // Regex fallback on raw HTML
-      const videoMatch = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
-      if (videoMatch) {
-        return res.json({ videoId: videoMatch[1], title: searchTerm });
+      // Regex fallback on raw HTML if needed
+      if (candidates.length === 0) {
+        for (const match of html.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g)) {
+          addCandidate(candidates, seen, match[1], searchTerm);
+          if (candidates.length >= maxResults) break;
+        }
+      }
+
+      if (candidates.length > 0) {
+        return res.json({
+          videoId: candidates[0].videoId,
+          title: candidates[0].title,
+          candidates
+        });
       }
     }
   } catch (err) {
@@ -236,10 +256,19 @@ app.get('/api/search', async (req, res) => {
     if (pipedRes.ok) {
       const pipedData = await pipedRes.json();
       if (pipedData?.items?.length > 0) {
-        const item = pipedData.items[0];
-        const videoId = item.url ? item.url.replace('/watch?v=', '') : null;
-        if (videoId) {
-          return res.json({ videoId, title: item.title || searchTerm });
+        const candidates = [];
+        const seen = new Set();
+        for (const item of pipedData.items) {
+          const videoId = item.url ? item.url.replace('/watch?v=', '').split('&')[0] : null;
+          addCandidate(candidates, seen, videoId, item.title || searchTerm);
+          if (candidates.length >= maxResults) break;
+        }
+        if (candidates.length > 0) {
+          return res.json({
+            videoId: candidates[0].videoId,
+            title: candidates[0].title,
+            candidates
+          });
         }
       }
     }
@@ -248,7 +277,8 @@ app.get('/api/search', async (req, res) => {
   }
 
   // Default fallback if all search providers fail
-  return res.json({ videoId: 'L0MK7qz13bU', title: searchTerm });
+  const fallback = [{ videoId: 'L0MK7qz13bU', title: searchTerm }];
+  return res.json({ videoId: fallback[0].videoId, title: fallback[0].title, candidates: fallback });
 });
 
 // Serve static assets and HTML
