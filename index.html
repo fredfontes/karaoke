@@ -358,6 +358,37 @@
                         <i class="fa-solid fa-plus text-sm"></i>
                         <span>Adicionar à Fila</span>
                     </button>
+
+                    <!-- Aviso local de direitos autorais / vídeo bloqueado (visível apenas para este usuário) -->
+                    <div id="copyrightWarningBox" class="hidden rounded-2xl bg-amber-500/10 border border-amber-500/35 p-4 space-y-3 backdrop-blur-md">
+                        <div class="flex items-start justify-between gap-2.5">
+                            <div class="flex items-start gap-2.5">
+                                <div class="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0 mt-0.5 border border-amber-500/30">
+                                    <i class="fa-solid fa-copyright text-sm"></i>
+                                </div>
+                                <div>
+                                    <h4 class="text-xs font-extrabold text-amber-300 uppercase tracking-wide">Música com direitos autorais</h4>
+                                    <p class="text-xs text-slate-200 mt-1 leading-relaxed">
+                                        O YouTube bloqueou a reprodução desta versão (<span id="copyrightSongTitle" class="font-bold text-white"></span>) no karaokê. Ela <strong>não</strong> foi adicionada à fila.
+                                    </p>
+                                </div>
+                            </div>
+                            <button type="button" onclick="hideCopyrightWarning()" aria-label="Fechar aviso" class="text-slate-400 hover:text-white transition-colors p-1 shrink-0">
+                                <i class="fa-solid fa-xmark text-sm"></i>
+                            </button>
+                        </div>
+
+                        <a id="copyrightYoutubeSearchBtn" href="https://www.youtube.com/results?search_query=karaoke" target="_blank" rel="noopener noreferrer" class="w-full bg-red-600 hover:bg-red-500 text-white font-extrabold py-3 px-4 rounded-xl text-xs transition-all flex items-center justify-center gap-2 shadow-lg shadow-red-600/20">
+                            <i class="fa-brands fa-youtube text-base"></i>
+                            <span>Pesquisar no YouTube</span>
+                            <i class="fa-solid fa-arrow-up-right-from-square text-[10px] opacity-80"></i>
+                        </a>
+
+                        <p class="text-[11px] text-amber-200/85 leading-relaxed">
+                            <i class="fa-solid fa-lightbulb text-amber-400 mr-1"></i>
+                            Procure <strong>outras versões que não sejam a primeira</strong> da pesquisa, copie o link do vídeo no YouTube e cole no campo <strong>Música ou Artista</strong> acima.
+                        </p>
+                    </div>
                 </div>
             </div>
 
@@ -414,6 +445,9 @@
     <!-- Toast Notifications -->
     <div id="toastContainer" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
 
+    <!-- Container oculto para pré-validação de permissão de reprodução do YouTube -->
+    <div id="ytProbeHost" aria-hidden="true" style="position:fixed;left:-9999px;top:-9999px;width:200px;height:200px;opacity:0;pointer-events:none;overflow:hidden;"></div>
+
     <!-- Firebase SDKs (Compat v10) -->
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
@@ -441,6 +475,8 @@
         let sessionData = { songs: [], status: 'idle', currentSong: null, countdown: null };
         let player = null;
         let isPlayerReady = false;
+        let isYTApiLoaded = false;
+        let activeProbeCleanup = null;
         let countdownInterval = null;
         let retryConnectionInterval = null;
         let sseSource = null;
@@ -867,6 +903,7 @@
         firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
 
         function onYouTubeIframeAPIReady() {
+            isYTApiLoaded = true;
             try {
                 player = new YT.Player('ytPlayer', {
                     height: '100%',
@@ -1002,8 +1039,14 @@
             document.getElementById('screenLanding').classList.remove('hidden');
             document.getElementById('sessionBadge').classList.add('hidden');
             hideError();
+            hideCopyrightWarning();
             hideCountdown();
             minimizePlayer();
+
+            if (activeProbeCleanup) {
+                try { activeProbeCleanup(); } catch (e) {}
+                activeProbeCleanup = null;
+            }
 
             if (player && isPlayerReady && typeof player.stopVideo === 'function') {
                 try { player.stopVideo(); } catch(err){}
@@ -1448,15 +1491,183 @@
             showToast('Música fechada.', 'info');
         }
 
+        function showCopyrightWarning(songTitle, searchTerm) {
+            const box = document.getElementById('copyrightWarningBox');
+            const titleEl = document.getElementById('copyrightSongTitle');
+            const searchBtn = document.getElementById('copyrightYoutubeSearchBtn');
+            if (!box) return;
+
+            if (titleEl) {
+                titleEl.textContent = songTitle || 'esta música';
+            }
+
+            if (searchBtn) {
+                const cleanTerm = (searchTerm || 'karaoke').trim();
+                const ytTerm = cleanTerm.toLowerCase().includes('karaoke') ? cleanTerm : `${cleanTerm} karaoke`;
+                searchBtn.href = `https://www.youtube.com/results?search_query=${encodeURIComponent(ytTerm)}`;
+            }
+
+            box.classList.remove('hidden');
+            try {
+                box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            } catch (e) {}
+        }
+
+        function hideCopyrightWarning() {
+            const box = document.getElementById('copyrightWarningBox');
+            if (box) box.classList.add('hidden');
+        }
+
+        async function waitForYouTubeApi(maxWaitMs = 2000) {
+            if (window.YT && typeof window.YT.Player === 'function') return true;
+            const started = Date.now();
+            while (Date.now() - started < maxWaitMs) {
+                await new Promise(resolve => setTimeout(resolve, 100));
+                if (window.YT && typeof window.YT.Player === 'function') return true;
+            }
+            return false;
+        }
+
+        async function checkVideoEmbeddable(videoId) {
+            let oembedTitle = null;
+
+            // 1. Verificação rápida via oEmbed do YouTube (detecta bloqueio direto de incorporação e obtém o título real)
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 2500);
+                const res = await fetch(
+                    `https://www.youtube.com/oembed?url=${encodeURIComponent('https://www.youtube.com/watch?v=' + videoId)}&format=json`,
+                    { signal: controller.signal }
+                );
+                clearTimeout(timeoutId);
+
+                if (res.status === 401 || res.status === 403 || res.status === 404) {
+                    return { playable: false, reason: 'oembed', status: res.status, title: null };
+                }
+
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data && data.title) oembedTitle = data.title;
+                }
+            } catch (err) {
+                // Em caso de falha de rede no oEmbed, continua para a verificação via IFrame Player
+            }
+
+            // 2. Verificação real via YouTube IFrame Player oculto e mudo (detecta bloqueios de direitos autorais / Content ID erros 101 e 150)
+            const apiReady = await waitForYouTubeApi(2000);
+            const host = document.getElementById('ytProbeHost');
+            if (!apiReady || !host) {
+                return { playable: true, title: oembedTitle, skippedProbe: true };
+            }
+
+            if (activeProbeCleanup) {
+                try { activeProbeCleanup(); } catch (e) {}
+                activeProbeCleanup = null;
+            }
+
+            return new Promise((resolve) => {
+                let settled = false;
+                let probePlayer = null;
+                let timeoutId = null;
+
+                let cancelProbe = null;
+
+                const cleanup = () => {
+                    if (timeoutId) {
+                        clearTimeout(timeoutId);
+                        timeoutId = null;
+                    }
+                    if (probePlayer) {
+                        try {
+                            if (typeof probePlayer.stopVideo === 'function') probePlayer.stopVideo();
+                            if (typeof probePlayer.destroy === 'function') probePlayer.destroy();
+                        } catch (e) {}
+                        probePlayer = null;
+                    }
+                    host.innerHTML = '';
+                    if (activeProbeCleanup === cancelProbe) {
+                        activeProbeCleanup = null;
+                    }
+                };
+
+                const finish = (result) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve(result);
+                };
+
+                cancelProbe = () => finish({ playable: true, title: oembedTitle, cancelled: true });
+                activeProbeCleanup = cancelProbe;
+
+                const targetId = `ytProbeTarget_${Date.now()}`;
+                host.innerHTML = `<div id="${targetId}"></div>`;
+
+                timeoutId = setTimeout(() => {
+                    // Fail-open em caso de lentidão ou bloqueio de autoplay no dispositivo
+                    finish({ playable: true, title: oembedTitle, timedOut: true });
+                }, 4500);
+
+                try {
+                    const playerVars = {
+                        autoplay: 1,
+                        mute: 1,
+                        controls: 0,
+                        playsinline: 1,
+                        rel: 0,
+                        modestbranding: 1,
+                        enablejsapi: 1
+                    };
+                    if (window.location.origin && window.location.origin !== 'null' && window.location.protocol.startsWith('http')) {
+                        playerVars.origin = window.location.origin;
+                    }
+
+                    probePlayer = new YT.Player(targetId, {
+                        width: 200,
+                        height: 200,
+                        videoId,
+                        playerVars,
+                        events: {
+                            onReady: (e) => {
+                                if (settled) return;
+                                try {
+                                    e.target.mute();
+                                    e.target.setVolume(0);
+                                    e.target.playVideo();
+                                } catch (err) {}
+                            },
+                            onStateChange: (e) => {
+                                if (settled) return;
+                                if (e.data === YT.PlayerState.PLAYING) {
+                                    finish({ playable: true, title: oembedTitle });
+                                }
+                            },
+                            onError: (e) => {
+                                if (settled) return;
+                                const code = Number(e.data);
+                                if (code === 100 || code === 101 || code === 150 || code === 153) {
+                                    finish({ playable: false, reason: 'yt_error', errorCode: code, title: oembedTitle });
+                                } else {
+                                    finish({ playable: true, title: oembedTitle, errorCode: code });
+                                }
+                            }
+                        }
+                    });
+                } catch (err) {
+                    finish({ playable: true, title: oembedTitle, probeError: true });
+                }
+            });
+        }
+
         async function fetchYouTubeVideoId(query) {
             // Se o usuário colou uma URL do YouTube ou ID direto de 11 caracteres
-            const urlMatch = query.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|watch\?v=|watch\?.+&v=))([\w-]{11})/);
+            const urlMatch = query.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|shorts\/|live\/|watch\?v=|watch\?.+&v=))([\w-]{11})/);
             if (urlMatch && urlMatch[1]) {
-                return { videoId: urlMatch[1], title: "Música Selecionada via Link" };
+                return { videoId: urlMatch[1], title: "Música Selecionada via Link", isDirectLink: true, searchTerm: null };
             }
 
             if (/^[a-zA-Z0-9_-]{11}$/.test(query.trim())) {
-                return { videoId: query.trim(), title: "Música Selecionada" };
+                return { videoId: query.trim(), title: "Música Selecionada", isDirectLink: true, searchTerm: null };
             }
 
             const searchTerm = query.toLowerCase().includes('karaoke') ? query : `${query} karaoke`;
@@ -1470,7 +1681,7 @@
                 if (response.ok) {
                     const data = await response.json();
                     if (data && data.videoId) {
-                        return { videoId: data.videoId, title: data.title || searchTerm };
+                        return { videoId: data.videoId, title: data.title || searchTerm, isDirectLink: false, searchTerm };
                     }
                 }
             } catch (err) {}
@@ -1498,7 +1709,7 @@
                                 if (item && item.url) {
                                     const vidId = item.url.replace('/watch?v=', '').split('&')[0];
                                     if (vidId && vidId.length === 11) {
-                                        return { videoId: vidId, title: item.title || searchTerm };
+                                        return { videoId: vidId, title: item.title || searchTerm, isDirectLink: false, searchTerm };
                                     }
                                 }
                             }
@@ -1525,6 +1736,7 @@
                 return;
             }
 
+            hideCopyrightWarning();
             currentUser.name = userName;
 
             btn.disabled = true;
@@ -1537,6 +1749,26 @@
                 btn.disabled = false;
                 btn.innerHTML = `<i class="fa-solid fa-plus text-sm"></i> <span>Adicionar à Fila</span>`;
                 showToast(err.message, 'error');
+                return;
+            }
+
+            // Verifica se o vídeo permite reprodução incorporada (evita bloqueio por direitos autorais no palco)
+            btn.innerHTML = `<i class="fa-solid fa-shield-halved animate-pulse"></i> <span>Verificando permissão do vídeo...</span>`;
+            const embedCheck = await checkVideoEmbeddable(songResult.videoId);
+
+            if (embedCheck.title && songResult.isDirectLink) {
+                songResult.title = embedCheck.title;
+            }
+
+            if (!embedCheck.playable) {
+                btn.disabled = false;
+                btn.innerHTML = `<i class="fa-solid fa-plus text-sm"></i> <span>Adicionar à Fila</span>`;
+
+                const fallbackSearchTerm = songResult.searchTerm
+                    || embedCheck.title
+                    || (!songResult.isDirectLink ? query : 'karaoke');
+
+                showCopyrightWarning(songResult.title, fallbackSearchTerm);
                 return;
             }
 
