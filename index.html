@@ -217,15 +217,27 @@
                             </p>
                         </div>
 
-                        <div id="countdownOverlay" class="hidden absolute inset-0 z-30 bg-black/95 backdrop-blur-2xl flex flex-col items-center justify-center p-6 text-center">
-                            <span class="text-xs font-extrabold tracking-widest text-pink-400 uppercase mb-2">A SEGUIR NO PALCO</span>
-                            <h2 id="nextSingerName" class="text-3xl md:text-5xl font-black text-white mb-2">---</h2>
-                            <p id="nextSongTitle" class="text-base md:text-xl text-slate-400 max-w-lg mb-6 line-clamp-1">---</p>
+                        <div id="countdownOverlay" class="hidden absolute inset-0 z-30 bg-black/95 backdrop-blur-2xl flex flex-col items-center justify-center p-5 md:p-6 text-center overflow-y-auto">
+                            <span class="text-xs font-extrabold tracking-widest text-pink-400 uppercase mb-1.5">A SEGUIR NO PALCO</span>
+                            <h2 id="nextSingerName" class="text-3xl md:text-5xl font-black text-white mb-1.5">---</h2>
+                            <p id="nextSongTitle" class="text-sm md:text-lg text-slate-400 max-w-lg mb-4 line-clamp-1">---</p>
                             
-                            <div class="relative flex items-center justify-center">
-                                <div class="w-32 h-32 md:w-40 md:h-40 rounded-full border-4 border-pink-500/20 flex items-center justify-center">
-                                    <span id="countdownTimer" class="text-5xl md:text-7xl font-black text-pink-500 animate-pulse-fast">10</span>
+                            <div class="relative flex items-center justify-center mb-4">
+                                <div class="w-24 h-24 md:w-32 md:h-32 rounded-full border-4 border-pink-500/20 flex items-center justify-center">
+                                    <span id="countdownTimer" class="text-4xl md:text-6xl font-black text-pink-500 animate-pulse-fast">10</span>
                                 </div>
+                            </div>
+
+                            <!-- Próximos na fila de espera (até 5 próximos) -->
+                            <div id="countdownUpcomingQueue" class="hidden w-full max-w-md bg-white/5 border border-white/10 rounded-2xl p-3.5 text-left backdrop-blur-md">
+                                <div class="flex items-center justify-between mb-2">
+                                    <span class="text-[10px] font-extrabold uppercase tracking-wider text-pink-400 flex items-center gap-1.5">
+                                        <i class="fa-solid fa-list-ol"></i>
+                                        <span>Próximos na fila</span>
+                                    </span>
+                                    <span id="countdownUpcomingExtra" class="hidden text-[10px] font-bold text-slate-400"></span>
+                                </div>
+                                <div id="countdownUpcomingList" class="space-y-1.5"></div>
                             </div>
                         </div>
 
@@ -1373,6 +1385,50 @@
             }
         }
 
+        function renderCountdownUpcomingQueue(activeSongId) {
+            const container = document.getElementById('countdownUpcomingQueue');
+            const listEl = document.getElementById('countdownUpcomingList');
+            const extraEl = document.getElementById('countdownUpcomingExtra');
+            if (!container || !listEl) return;
+
+            const allSongs = sessionData.songs || [];
+            const remaining = allSongs.filter((s, idx) => {
+                if (!s) return false;
+                if (activeSongId != null) return String(s.id) !== String(activeSongId);
+                return idx > 0;
+            });
+
+            if (remaining.length === 0) {
+                container.classList.add('hidden');
+                listEl.innerHTML = '';
+                if (extraEl) extraEl.classList.add('hidden');
+                return;
+            }
+
+            const topFive = remaining.slice(0, 5);
+            listEl.innerHTML = topFive.map((song, idx) => `
+                <div class="flex items-center gap-2.5 bg-black/50 border border-white/5 px-2.5 py-1.5 rounded-xl">
+                    <span class="text-[11px] font-black font-mono text-pink-400 w-4 shrink-0">${idx + 1}</span>
+                    <div class="min-w-0 flex-grow flex items-center justify-between gap-2">
+                        <span class="text-xs font-bold text-white truncate">${escapeHtml(song.userName)}</span>
+                        <span class="text-[11px] text-slate-400 truncate max-w-[60%]">${escapeHtml(song.title || 'Música')}</span>
+                    </div>
+                </div>
+            `).join('');
+
+            if (extraEl) {
+                const extraCount = remaining.length - topFive.length;
+                if (extraCount > 0) {
+                    extraEl.textContent = `+${extraCount} na fila`;
+                    extraEl.classList.remove('hidden');
+                } else {
+                    extraEl.classList.add('hidden');
+                }
+            }
+
+            container.classList.remove('hidden');
+        }
+
         function startCountdown(song) {
             if (sessionData.currentSong) {
                 hideCountdown();
@@ -1386,6 +1442,7 @@
 
             document.getElementById('nextSingerName').textContent = song.userName;
             document.getElementById('nextSongTitle').textContent = song.title || 'Música Selecionada';
+            renderCountdownUpcomingQueue(song.id);
             
             const overlay = document.getElementById('countdownOverlay');
             if (overlay) {
@@ -2122,12 +2179,16 @@
                     <div class="flex items-center gap-3 overflow-hidden">
                         <span class="text-xs font-black font-mono text-pink-400 w-4">${idx + 1}</span>
                         <div class="truncate">
-                            <h5 class="text-xs font-bold text-white truncate">${song.title}</h5>
-                            <p class="text-[10px] text-slate-400"><i class="fa-solid fa-user text-[9px]"></i> ${song.userName}</p>
+                            <h5 class="text-xs font-bold text-white truncate">${escapeHtml(song.title)}</h5>
+                            <p class="text-[10px] text-slate-400"><i class="fa-solid fa-user text-[9px]"></i> ${escapeHtml(song.userName)}</p>
                         </div>
                     </div>
                 </div>
             `).join('');
+
+            if (isCountdownActive) {
+                renderCountdownUpcomingQueue(currentCountdownSongId);
+            }
         }
 
         async function deleteMySong(songId, btnEl) {
