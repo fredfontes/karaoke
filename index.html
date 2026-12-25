@@ -490,6 +490,40 @@
         let currentCountdownSongId = null;
         let currentSingerAlertDismissed = null;
 
+        function getOrCreateGuestClientId() {
+            const storageKey = 'karaoke_guest_client_id';
+            try {
+                let id = localStorage.getItem(storageKey);
+                if (!id) {
+                    id = 'g_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+                    localStorage.setItem(storageKey, id);
+                }
+                return id;
+            } catch (e) {
+                return 'g_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+            }
+        }
+
+        const guestClientId = getOrCreateGuestClientId();
+
+        function isSongOwnedByMe(song) {
+            if (!song) return false;
+            if (song.ownerId) {
+                return String(song.ownerId) === String(guestClientId);
+            }
+            const myName = (currentUser.name || document.getElementById('guestNameQuickInput')?.value || '').trim().toLowerCase();
+            return Boolean(myName && (song.userName || '').trim().toLowerCase() === myName);
+        }
+
+        function escapeHtml(str) {
+            return String(str || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         function normalizeSessionData(raw) {
             if (!raw || typeof raw !== 'object') return null;
             const songs = Array.isArray(raw.songs)
@@ -712,6 +746,61 @@
             if (!cloudOk && !localOk && !permissionDenied) {
                 if (!sessionData.songs) sessionData.songs = [];
                 sessionData.songs.push(newSong);
+                const fallbackRes = await syncSessionToCloud(code, sessionData);
+                cloudOk = fallbackRes.cloudOk;
+                permissionDenied = fallbackRes.permissionDenied;
+            }
+
+            return { ok: cloudOk || localOk, cloudOk, localOk, permissionDenied };
+        }
+
+        async function removeSongFromSession(code, songId) {
+            await initFirebase();
+
+            let cloudOk = false;
+            let permissionDenied = false;
+
+            if (rtdb) {
+                try {
+                    const result = await withTimeout(
+                        rtdb.ref('sessions/' + code + '/songs').transaction((current) => {
+                            const list = Array.isArray(current)
+                                ? current.filter(Boolean)
+                                : (current && typeof current === 'object' ? Object.values(current).filter(Boolean) : []);
+                            return list.filter(s => String(s.id) !== String(songId));
+                        }),
+                        6000,
+                        'Timeout RTDB delete transaction'
+                    );
+                    if (result && result.committed) {
+                        const updatedSongs = result.snapshot.val();
+                        sessionData.songs = Array.isArray(updatedSongs)
+                            ? updatedSongs.filter(Boolean)
+                            : (updatedSongs ? Object.values(updatedSongs).filter(Boolean) : []);
+                        cloudOk = true;
+                    }
+                } catch (e) {
+                    console.warn('Falha na transação de remoção no RTDB:', e);
+                    if (isPermissionError(e)) permissionDenied = true;
+                }
+            }
+
+            let localOk = false;
+            try {
+                const res = await fetch(`/api/sessions/${code}/songs/${encodeURIComponent(songId)}`, {
+                    method: 'DELETE'
+                });
+                if (res.ok) {
+                    const payload = await res.json();
+                    if (payload && payload.session) {
+                        sessionData = normalizeSessionData(payload.session);
+                    }
+                    localOk = true;
+                }
+            } catch (e) {}
+
+            if (!cloudOk && !localOk && !permissionDenied) {
+                sessionData.songs = (sessionData.songs || []).filter(s => String(s.id) !== String(songId));
                 const fallbackRes = await syncSessionToCloud(code, sessionData);
                 cloudOk = fallbackRes.cloudOk;
                 permissionDenied = fallbackRes.permissionDenied;
@@ -1239,6 +1328,15 @@
                 if (sessionData.currentSong) {
                     hideCountdown();
                 } else {
+                    if (isCountdownActive && currentCountdownSongId) {
+                        const stillInQueue = (sessionData.songs || []).some(s => String(s.id) === String(currentCountdownSongId));
+                        if (!stillInQueue) {
+                            hideCountdown();
+                            sessionData.countdown = null;
+                            sessionData.status = 'idle';
+                            updateSessionFieldsInCloud(currentSessionCode, { countdown: null, status: 'idle' });
+                        }
+                    }
                     checkQueueState();
                 }
             } else {
@@ -1871,6 +1969,7 @@
                 videoId: selectedSong.videoId,
                 title: selectedSong.title,
                 userName: userName,
+                ownerId: guestClientId,
                 createdAt: new Date().toISOString()
             };
 
@@ -2031,6 +2130,41 @@
             `).join('');
         }
 
+        async function deleteMySong(songId, btnEl) {
+            if (!currentSessionCode || !songId) return;
+
+            const songs = sessionData.songs || [];
+            const targetSong = songs.find(s => s && String(s.id) === String(songId));
+            if (!targetSong || !isSongOwnedByMe(targetSong)) {
+                showToast('Você só pode remover músicas que você adicionou.', 'error');
+                return;
+            }
+
+            if (btnEl) {
+                btnEl.disabled = true;
+                btnEl.innerHTML = `<i class="fa-solid fa-spinner animate-spin text-xs"></i>`;
+            }
+
+            const result = await removeSongFromSession(currentSessionCode, songId);
+
+            if (!result.ok) {
+                if (btnEl) {
+                    btnEl.disabled = false;
+                    btnEl.innerHTML = `<i class="fa-solid fa-trash-can text-xs"></i>`;
+                }
+                if (result.permissionDenied) {
+                    showFirebasePermissionError();
+                    showToast('Sem permissão para remover música no Firebase.', 'error');
+                } else {
+                    showToast('Não foi possível remover a música. Verifique sua conexão.', 'error');
+                }
+                return;
+            }
+
+            renderUI();
+            showToast('Música removida da fila.', 'info');
+        }
+
         function renderGuestQueue() {
             const list = document.getElementById('guestQueueList');
             const songs = sessionData.songs || [];
@@ -2041,17 +2175,29 @@
             if (songs.length === 0) {
                 list.innerHTML = `<p class="text-xs text-slate-500 text-center py-6">Nenhuma música na fila. Seja o primeiro!</p>`;
             } else {
-                list.innerHTML = songs.map((song, idx) => `
-                    <div class="bg-black/40 border border-white/5 p-3 rounded-2xl flex items-center justify-between gap-3 backdrop-blur-md">
-                        <div class="flex items-center gap-3 overflow-hidden">
-                            <span class="text-xs font-black font-mono text-pink-400 w-4">${idx + 1}</span>
-                            <div class="truncate">
-                                <h5 class="text-xs font-bold text-white truncate">${song.title}</h5>
-                                <p class="text-[10px] text-slate-400"><i class="fa-solid fa-user text-[9px]"></i> ${song.userName}</p>
+                list.innerHTML = songs.map((song, idx) => {
+                    const ownedByMe = isSongOwnedByMe(song);
+                    const safeTitle = escapeHtml(song.title);
+                    const safeUser = escapeHtml(song.userName);
+                    const safeId = escapeHtml(song.id);
+                    const deleteButtonHtml = ownedByMe
+                        ? `<button type="button" onclick="deleteMySong('${safeId}', this)" title="Remover música da fila" aria-label="Remover música da fila" class="shrink-0 w-8 h-8 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-400 hover:text-red-300 border border-red-500/20 flex items-center justify-center transition-all active:scale-95">
+                               <i class="fa-solid fa-trash-can text-xs"></i>
+                           </button>`
+                        : '';
+                    return `
+                        <div class="bg-black/40 border border-white/5 p-3 rounded-2xl flex items-center justify-between gap-3 backdrop-blur-md">
+                            <div class="flex items-center gap-3 overflow-hidden">
+                                <span class="text-xs font-black font-mono text-pink-400 w-4 shrink-0">${idx + 1}</span>
+                                <div class="truncate">
+                                    <h5 class="text-xs font-bold text-white truncate">${safeTitle}</h5>
+                                    <p class="text-[10px] text-slate-400"><i class="fa-solid fa-user text-[9px]"></i> ${safeUser}</p>
+                                </div>
                             </div>
+                            ${deleteButtonHtml}
                         </div>
-                    </div>
-                `).join('');
+                    `;
+                }).join('');
             }
 
             // 2. Chamar cantor para o palco no celular

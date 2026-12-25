@@ -105,6 +105,30 @@ app.post('/api/sessions/:code/songs', (req, res) => {
   res.json({ success: true, session });
 });
 
+// Direct endpoint to remove a song from the queue
+app.delete('/api/sessions/:code/songs/:songId', (req, res) => {
+  const { code, songId } = req.params;
+  const session = sessions.get(code);
+  if (!session) {
+    return res.status(404).json({ error: 'Session not found' });
+  }
+
+  if (!Array.isArray(session.songs)) session.songs = [];
+  session.songs = session.songs.filter(s => s && String(s.id) !== String(songId));
+
+  if (session.countdown && String(session.countdown.songId) === String(songId)) {
+    session.countdown = null;
+    if (session.status === 'countdown') session.status = 'idle';
+  }
+
+  session.updatedAt = new Date().toISOString();
+  sessions.set(code, session);
+  persistSessions();
+  broadcastSession(code, session);
+
+  res.json({ success: true, session });
+});
+
 // Update countdown state across all devices
 app.post('/api/sessions/:code/countdown', (req, res) => {
   const { code } = req.params;
